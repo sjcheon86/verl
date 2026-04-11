@@ -399,18 +399,27 @@ def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional
     if num_prompt_logprobs is None:
         return
 
-    prompt_logprobs_ls, prompt_ids_ls = [], []
+    prompt_logprobs_ls, prompt_ids_ls, prompt_sampled_logprobs_ls = [], [], []
     # NOTE: logprob of first prompt token is None.
-    for logprobs_dict in output.prompt_logprobs[1:]:
+    for sampled_token_id, logprobs_dict in zip(output.prompt_token_ids[1:], output.prompt_logprobs[1:], strict=True):
+        sampled_token_id = int(sampled_token_id)
+        sampled_logprob = logprobs_dict.get(sampled_token_id)
+        if sampled_logprob is None:
+            sampled_logprob = logprobs_dict.get(str(sampled_token_id))
+        if sampled_logprob is None:
+            raise ValueError(
+                f"vLLM prompt_logprobs did not contain the prompt token itself. Missing token_id={sampled_token_id}."
+            )
+
         if num_prompt_logprobs == 0:
-            token_id_str = list(logprobs_dict.keys())[0]
-            logprob = logprobs_dict[token_id_str].logprob
-            prompt_logprobs_ls.append([logprob])
-            prompt_ids_ls.append([int(token_id_str)])
+            prompt_logprobs_ls.append([sampled_logprob.logprob])
+            prompt_ids_ls.append([sampled_token_id])
         else:
             prompt_ids = [None] * num_prompt_logprobs
             prompt_logprobs = [None] * num_prompt_logprobs
-            # We get either top-k logprobs or top-k plus the sampled logprob (if sampled token is not in top-k)
+            # We get either top-k logprobs or top-k plus the sampled logprob (if sampled token is not in top-k).
+            # Keep the top-k distributional view in prompt_ids/prompt_logprobs, and store the actual prompt token's
+            # logprob separately so on-policy distillation can score the student token correctly.
             assert len(logprobs_dict) in [num_prompt_logprobs, num_prompt_logprobs + 1], len(logprobs_dict)
             for token_id_str, token_logprob in logprobs_dict.items():
                 rank = token_logprob.rank
@@ -421,10 +430,13 @@ def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional
                 prompt_logprobs[rank - 1] = logprob
             prompt_logprobs_ls.append(prompt_logprobs)
             prompt_ids_ls.append(prompt_ids)
+        prompt_sampled_logprobs_ls.append([sampled_logprob.logprob])
 
     # NOTE: pad a dummy prompt logprob for last prompt token.
     prompt_logprobs_ls.append([0.0] * max(num_prompt_logprobs, 1))
     prompt_ids_ls.append([0] * max(num_prompt_logprobs, 1))
+    prompt_sampled_logprobs_ls.append([0.0])
 
     result_dict["prompt_ids"] = prompt_ids_ls
     result_dict["prompt_logprobs"] = prompt_logprobs_ls
+    result_dict["prompt_sampled_logprobs"] = prompt_sampled_logprobs_ls

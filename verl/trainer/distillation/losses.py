@@ -155,6 +155,9 @@ def compute_topk_loss(
     for k, v in outputs.items():
         assert v.shape == expected_shape, f"Expected shape {expected_shape}, but got {v.shape} for {k=}."
 
+    # EOPD keeps any extra per-token teacher metadata (for example teacher_entropy_topk)
+    # in model_output alongside distillation_losses/student_mass/teacher_mass.
+
     return outputs
 
 
@@ -214,6 +217,25 @@ def distillation_ppo_loss(
     )
     policy_loss += distill_loss * distillation_loss_coef
     policy_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
+
+    # EOPD adds an extra supervised forward-KL path on high-entropy tokens.
+    eopd_supervised_fkl = model_output.get("eopd_supervised_fkl", None) if model_output is not None else None
+    if eopd_supervised_fkl is not None:
+        eopd_fkl_loss = agg_loss(
+            loss_mat=eopd_supervised_fkl,
+            loss_mask=data["response_mask"],
+            loss_agg_mode=config.loss_agg_mode,
+            **config.global_batch_info,
+        )
+        eopd_fkl_coef = distillation_loss_config.eopd_fkl_coef
+        policy_loss = policy_loss + eopd_fkl_loss * eopd_fkl_coef
+        policy_metrics["distillation/eopd_supervised_fkl_coef"] = eopd_fkl_coef
+        policy_metrics["distillation/eopd_supervised_fkl_loss"] = Metric(
+            value=eopd_fkl_loss, aggregation=AggregationType.SUM
+        )
+        policy_metrics["distillation/eopd_supervised_fkl_weighted_loss"] = Metric(
+            value=eopd_fkl_loss * eopd_fkl_coef, aggregation=AggregationType.SUM
+        )
 
     return policy_loss, policy_metrics
 
@@ -317,6 +339,89 @@ def compute_forward_kl_topk(
     distillation_losses = distillation_losses.clamp_min(0.0)
 
     return distillation_losses, distillation_metrics
+
+
+@register_distillation_loss(DistillationLossSettings(names=["eopd"], use_topk=True))  # type: ignore[arg-type]
+def compute_eopd_loss(
+    config: ActorConfig,
+    distillation_config: DistillationConfig,
+    model_output: dict,
+    data: TensorDict,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Compute Entropy-Aware On-Policy Distillation (EOPD) loss."""
+    del config
+    loss_config = distillation_config.distillation_loss
+    entropy_threshold = loss_config.entropy_threshold
+
+    # L_FKL: forward KL over teacher top-k.
+    forward_kl_losses = no_padding_2_padding(model_output["distillation_losses"], data)
+    student_mass = no_padding_2_padding(model_output["student_mass"], data)
+    teacher_mass = no_padding_2_padding(model_output["teacher_mass"], data)
+    response_mask_bool = data["response_mask"].bool()
+    forward_kl_losses = forward_kl_losses.clamp_min(0.0)
+
+    teacher_topk_logprobs = no_padding_2_padding(data["teacher_logprobs"], data)
+    if "teacher_entropy_topk" in model_output:
+        teacher_entropy = no_padding_2_padding(model_output["teacher_entropy_topk"], data)
+    elif "teacher_entropy" in data.keys():
+        teacher_entropy = no_padding_2_padding(data["teacher_entropy"], data)
+    elif teacher_topk_logprobs.dim() == 3:
+        teacher_probs = teacher_topk_logprobs.float().exp()
+        teacher_entropy = -(teacher_probs * teacher_topk_logprobs.float()).sum(dim=-1).clamp_min(0.0)
+    else:
+        teacher_entropy = torch.zeros_like(forward_kl_losses)
+
+    high_entropy_indicator = (teacher_entropy > entropy_threshold).float()
+    masked_forward_kl = high_entropy_indicator * forward_kl_losses
+    model_output["eopd_supervised_fkl"] = masked_forward_kl
+
+    # L_OPD: reverse KL on the actual student token, not the teacher's rank-1 token.
+    student_log_probs = no_padding_2_padding(model_output["log_probs"], data)
+    teacher_sampled_logprobs = data.get("teacher_sampled_logprobs", None)
+    if teacher_sampled_logprobs is not None:
+        teacher_sampled_logprobs = no_padding_2_padding(teacher_sampled_logprobs, data)
+    elif teacher_topk_logprobs.dim() == 3:
+        teacher_sampled_logprobs = teacher_topk_logprobs[..., 0]
+    else:
+        teacher_sampled_logprobs = teacher_topk_logprobs.squeeze(-1)
+    reverse_kl_losses = kl_penalty(
+        logprob=student_log_probs,
+        ref_logprob=teacher_sampled_logprobs,
+        kl_penalty="k1",
+    )
+
+    high_entropy_ratio = high_entropy_indicator[response_mask_bool].mean().item() if response_mask_bool.any() else 0.0
+    entropy_vals = teacher_entropy[response_mask_bool]
+    student_mass_vals = student_mass[response_mask_bool]
+    teacher_mass_vals = teacher_mass[response_mask_bool]
+    distillation_metrics = {
+        "distillation/eopd_high_entropy_ratio": high_entropy_ratio,
+        "distillation/teacher_entropy_mean": (
+            Metric(AggregationType.MEAN, entropy_vals.mean()) if entropy_vals.numel() > 0 else 0.0
+        ),
+        "distillation/teacher_entropy_max": (
+            Metric(AggregationType.MAX, entropy_vals.max()) if entropy_vals.numel() > 0 else 0.0
+        ),
+        "distillation/forward_kl_mean": (
+            Metric(AggregationType.MEAN, forward_kl_losses[response_mask_bool].mean())
+            if response_mask_bool.any()
+            else 0.0
+        ),
+        "distillation/masked_forward_kl_mean": (
+            Metric(AggregationType.MEAN, masked_forward_kl[response_mask_bool].mean())
+            if response_mask_bool.any()
+            else 0.0
+        ),
+        "distillation/reverse_kl_mean": (
+            Metric(AggregationType.MEAN, reverse_kl_losses[response_mask_bool].mean())
+            if response_mask_bool.any()
+            else 0.0
+        ),
+        "distillation/student_mass": student_mass_vals.mean().item() if student_mass_vals.numel() > 0 else 0.0,
+        "distillation/teacher_mass": teacher_mass_vals.mean().item() if teacher_mass_vals.numel() > 0 else 0.0,
+    }
+
+    return reverse_kl_losses, distillation_metrics
 
 
 @register_distillation_loss(

@@ -73,4 +73,10 @@ def compute_forward_kl_topk(
         teacher_topk_log_probs = teacher_topk_log_probs.clamp_min(loss_config.log_prob_min_clamp)
     distillation_losses = kl_divergence(log_q=student_topk_log_probs, log_p=teacher_topk_log_probs)
 
-    return {"distillation_losses": distillation_losses, "student_mass": student_mass, "teacher_mass": teacher_mass}
+    outputs = {"distillation_losses": distillation_losses, "student_mass": student_mass, "teacher_mass": teacher_mass}
+    if getattr(loss_config, "entropy_aware", False):
+        teacher_probs = teacher_topk_log_probs.float().exp()
+        teacher_entropy = -(teacher_probs * teacher_topk_log_probs.float()).sum(dim=-1).clamp_min(0.0)
+        outputs["teacher_entropy_topk"] = teacher_entropy
+
+    return outputs

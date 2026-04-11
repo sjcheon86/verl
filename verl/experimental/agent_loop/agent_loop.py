@@ -256,6 +256,10 @@ class _InternalAgentLoopOutput(AgentLoopOutput):
     """Padded log probabilities from teacher model for prompt/response tokens."""
     teacher_ids: Optional[torch.Tensor] = None
     """Padded token ids corresponding to the teacher log probabilities."""
+    teacher_sampled_logprobs: Optional[torch.Tensor] = None
+    """Padded teacher log probabilities on the actual student tokens."""
+    teacher_entropy: Optional[torch.Tensor] = None
+    """Padded per-token teacher entropy."""
     routed_experts: Optional[torch.Tensor] = None
     """Padded routed experts for the total tokens."""
     multi_modal_inputs: Optional[dict[str, torch.Tensor]] = None
@@ -749,15 +753,17 @@ class AgentLoopWorker:
             response_ids=output.response_ids,
             validate=validate,
         )
-        teacher_ids, teacher_logprobs = (
+        teacher_ids, teacher_logprobs, teacher_sampled_logprobs, teacher_entropy = (
             output.extra_fields.pop("teacher_ids", None),
             output.extra_fields.pop("teacher_logprobs", None),
+            output.extra_fields.pop("teacher_sampled_logprobs", None),
+            output.extra_fields.pop("teacher_entropy", None),
         )
         if teacher_ids is not None and teacher_logprobs is not None:
             # TODO(wuxibin): remove padding and use tensordict.
             from verl.experimental.teacher_loop.teacher_manager import _pad_teacher_outputs
 
-            teacher_ids, teacher_logprobs = _pad_teacher_outputs(
+            teacher_ids, teacher_logprobs, teacher_sampled_logprobs, teacher_entropy = _pad_teacher_outputs(
                 teacher_ids,
                 teacher_logprobs,
                 prompt_width=prompt_output["input_ids"].shape[1],
@@ -765,6 +771,8 @@ class AgentLoopWorker:
                 prompt_length=len(output.prompt_ids),
                 response_length=len(output.response_ids),
                 pad_token_id=self.tokenizer.pad_token_id,
+                teacher_sampled_logprobs=teacher_sampled_logprobs,
+                teacher_entropy=teacher_entropy,
             )
 
         return _InternalAgentLoopOutput(
@@ -780,6 +788,8 @@ class AgentLoopWorker:
             multi_modal_data=output.multi_modal_data,
             teacher_logprobs=teacher_logprobs,
             teacher_ids=teacher_ids,
+            teacher_sampled_logprobs=teacher_sampled_logprobs,
+            teacher_entropy=teacher_entropy,
             reward_score=output.reward_score,
             num_turns=output.num_turns,
             metrics=output.metrics,
@@ -885,12 +895,21 @@ class AgentLoopWorker:
     async def _compute_teacher_logprobs(self, output: AgentLoopOutput, prompt_ids, response_ids, validate):
         """Compute teacher logprobs for single sample."""
         if self.stream_teacher_with_rollout and not validate:
-            teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+            (
+                teacher_ids,
+                teacher_logprobs,
+                teacher_sampled_logprobs,
+                teacher_entropy,
+            ) = await self.teacher_server_manager.compute_teacher_logprobs_single(
                 sequence_ids=prompt_ids + response_ids,
                 multi_modal_data=output.multi_modal_data,
+                compute_entropy=getattr(self.distillation_config.distillation_loss, "compute_teacher_entropy", False),
             )
             output.extra_fields["teacher_ids"] = teacher_ids
             output.extra_fields["teacher_logprobs"] = teacher_logprobs
+            output.extra_fields["teacher_sampled_logprobs"] = teacher_sampled_logprobs
+            if teacher_entropy is not None:
+                output.extra_fields["teacher_entropy"] = teacher_entropy
 
     def _postprocess(
         self,
@@ -914,6 +933,12 @@ class AgentLoopWorker:
         if inputs[0].teacher_logprobs is not None and inputs[0].teacher_ids is not None:
             optional_outputs["teacher_logprobs"] = torch.cat([input.teacher_logprobs for input in inputs], dim=0)
             optional_outputs["teacher_ids"] = torch.cat([input.teacher_ids for input in inputs], dim=0)
+        if inputs[0].teacher_sampled_logprobs is not None:
+            optional_outputs["teacher_sampled_logprobs"] = torch.cat(
+                [input.teacher_sampled_logprobs for input in inputs], dim=0
+            )
+        if inputs[0].teacher_entropy is not None:
+            optional_outputs["teacher_entropy"] = torch.cat([input.teacher_entropy for input in inputs], dim=0)
         batch = TensorDict(
             {
                 "prompts": prompt_ids,  # [bsz, prompt_length]

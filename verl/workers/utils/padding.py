@@ -93,6 +93,24 @@ def left_right_2_no_padding(data: TensorDict) -> TensorDict:
         data["teacher_logprobs"] = teacher_logprobs_nested
         data["teacher_ids"] = teacher_ids_nested
 
+    # (bsz, seqlen) - teacher log probabilities on the actual student-sampled tokens
+    teacher_sampled_logprobs = data.get("teacher_sampled_logprobs", None)
+    if teacher_sampled_logprobs is not None:
+        teacher_sampled_logprobs_rmpad = index_first_axis(teacher_sampled_logprobs.unsqueeze(-1).flatten(0, 1), indices)
+        teacher_sampled_logprobs_nested = torch.nested.nested_tensor_from_jagged(
+            teacher_sampled_logprobs_rmpad.squeeze(-1), offsets=cu_seqlens
+        )
+        data["teacher_sampled_logprobs"] = teacher_sampled_logprobs_nested
+
+    # (bsz, seqlen) - teacher per-token entropy for EOPD
+    teacher_entropy = data.get("teacher_entropy", None)
+    if teacher_entropy is not None:
+        teacher_entropy_rmpad = index_first_axis(teacher_entropy.unsqueeze(-1).flatten(0, 1), indices)
+        teacher_entropy_nested = torch.nested.nested_tensor_from_jagged(
+            teacher_entropy_rmpad.squeeze(-1), offsets=cu_seqlens
+        )
+        data["teacher_entropy"] = teacher_entropy_nested
+
     return data
 
 

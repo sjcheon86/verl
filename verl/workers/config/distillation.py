@@ -74,6 +74,15 @@ class DistillationLossConfig(BaseConfig):
     clip_ratio_low: float = 0.2
     clip_ratio_high: float = 0.2
 
+    # EOPD (Entropy-Aware On-Policy Distillation) settings
+    # When enabled, L_EOPD = L_OPD + λ · 𝟙[H_t^te > τ] · L_FKL.
+    # L_OPD (reverse KL) is optimized via policy gradient on all tokens.
+    # L_FKL (forward KL, supervised) is additionally applied on high-entropy tokens.
+    entropy_aware: bool = False
+    entropy_threshold: float = 0.8
+    eopd_fkl_coef: float = 1.0
+    compute_teacher_entropy: bool = False
+
     # Store global batch info for loss aggregation:
     # dp_size: data parallel size
     # batch_num_tokens: number of valid tokens in global batch
@@ -86,7 +95,17 @@ class DistillationLossConfig(BaseConfig):
 
     def __post_init__(self):
         self._mutable_fields.add("loss_settings")
+        self._mutable_fields.add("compute_teacher_entropy")
         from verl.trainer.distillation.losses import DistillationLossSettings, get_distillation_loss_settings
+
+        if self.entropy_aware:
+            self.compute_teacher_entropy = True
+            if self.loss_mode != "eopd":
+                logger.info(
+                    f"EOPD enabled: overriding loss_mode from '{self.loss_mode}' to 'eopd'. "
+                    f"entropy_threshold={self.entropy_threshold}"
+                )
+                self.loss_mode = "eopd"
 
         self.loss_settings: DistillationLossSettings = get_distillation_loss_settings(self.loss_mode)
 
