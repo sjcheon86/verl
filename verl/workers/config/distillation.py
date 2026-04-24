@@ -81,6 +81,7 @@ class DistillationLossConfig(BaseConfig):
     entropy_aware: bool = False
     entropy_threshold: float = 0.8
     eopd_fkl_coef: float = 1.0
+    # Deprecated compatibility knob: EOPD now derives entropy from teacher top-k logits in the model forward.
     compute_teacher_entropy: bool = False
 
     # Store global batch info for loss aggregation:
@@ -99,7 +100,6 @@ class DistillationLossConfig(BaseConfig):
         from verl.trainer.distillation.losses import DistillationLossSettings, get_distillation_loss_settings
 
         if self.entropy_aware:
-            self.compute_teacher_entropy = True
             if self.loss_mode != "eopd":
                 logger.info(
                     f"EOPD enabled: overriding loss_mode from '{self.loss_mode}' to 'eopd'. "

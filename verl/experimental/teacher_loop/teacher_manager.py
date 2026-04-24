@@ -44,16 +44,6 @@ def _get_teacher_sampling_params(
     }
 
 
-def _compute_teacher_entropy(teacher_logprobs: torch.Tensor) -> torch.Tensor:
-    """Compute per-token entropy from teacher top-k log probabilities."""
-    if teacher_logprobs.dim() == 1 or teacher_logprobs.shape[-1] == 1:
-        return torch.zeros(teacher_logprobs.shape[0], dtype=teacher_logprobs.dtype, device=teacher_logprobs.device)
-
-    probs = teacher_logprobs.float().exp()
-    entropy = -(probs * teacher_logprobs.float()).sum(dim=-1)
-    return entropy.clamp_min(0.0)
-
-
 def _pad_teacher_outputs(
     teacher_ids: torch.Tensor,
     teacher_logprobs: torch.Tensor,
@@ -63,8 +53,7 @@ def _pad_teacher_outputs(
     response_length: int,
     pad_token_id: int,
     teacher_sampled_logprobs: torch.Tensor | None = None,
-    teacher_entropy: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     # TODO(wuxibin): remove padding and use tensordict.
     left_pad_size = prompt_width - prompt_length
     right_pad_size = response_width - response_length
@@ -77,12 +66,7 @@ def _pad_teacher_outputs(
         sampled_padding = (left_pad_size, right_pad_size)
         padded_sampled_logprobs = F.pad(teacher_sampled_logprobs, sampled_padding, value=0.0).unsqueeze(0)
 
-    padded_entropy = None
-    if teacher_entropy is not None:
-        entropy_padding = (left_pad_size, right_pad_size)
-        padded_entropy = F.pad(teacher_entropy, entropy_padding, value=0.0).unsqueeze(0)
-
-    return padded_ids, padded_logprobs, padded_sampled_logprobs, padded_entropy
+    return padded_ids, padded_logprobs, padded_sampled_logprobs
 
 
 def _unpad_teacher_inputs(data: DataProto) -> tuple[list[int], int, int]:
@@ -130,8 +114,7 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
         self,
         sequence_ids: list[int],
         multi_modal_data: Optional[dict[str, Any]] = None,
-        compute_entropy: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute teacher log probabilities for a single unpadded sequence."""
         multi_modal_data = multi_modal_data or {}
         teacher_output = await self.generate(
@@ -149,11 +132,7 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
         assert teacher_ids.shape[0] == teacher_logprobs.shape[0] == len(sequence_ids)
         assert teacher_sampled_logprobs.shape[0] == len(sequence_ids)
 
-        teacher_entropy = None
-        if compute_entropy:
-            teacher_entropy = _compute_teacher_entropy(teacher_logprobs)
-
-        return teacher_ids, teacher_logprobs, teacher_sampled_logprobs, teacher_entropy
+        return teacher_ids, teacher_logprobs, teacher_sampled_logprobs
 
     async def compute_teacher_logprobs_batch(self, data: DataProto) -> DataProto:
         """Compute teacher log probabilities for a batch of prompt-response pairs."""
@@ -162,7 +141,6 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
         lengths = []
         prompt_width = data.batch["prompts"].shape[1]
         response_width = data.batch["responses"].shape[1]
-        compute_entropy = getattr(self.distillation_loss_config, "compute_teacher_entropy", False)
 
         # Compute logprobs for each sample in the batch
         for i in range(len(data)):
@@ -175,7 +153,6 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
                     self.compute_teacher_logprobs_single(
                         sequence_ids=sequence_ids,
                         multi_modal_data=multi_modal_data,
-                        compute_entropy=compute_entropy,
                     )
                 )
             )
@@ -185,14 +162,12 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
         padded_teacher_ids = []
         padded_teacher_logprobs = []
         padded_teacher_sampled_logprobs = []
-        padded_teacher_entropy = []
         has_sampled_logprobs = outputs[0][2] is not None
-        has_entropy = compute_entropy and outputs[0][3] is not None
-        for (teacher_ids, teacher_logprobs, teacher_sampled_logprobs, teacher_entropy), (
+        for (teacher_ids, teacher_logprobs, teacher_sampled_logprobs), (
             prompt_length,
             response_length,
         ) in zip(outputs, lengths, strict=True):
-            padded_ids, padded_logprobs, padded_sampled_logprobs, padded_entropy = _pad_teacher_outputs(
+            padded_ids, padded_logprobs, padded_sampled_logprobs = _pad_teacher_outputs(
                 teacher_ids,
                 teacher_logprobs,
                 prompt_width=prompt_width,
@@ -201,14 +176,11 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
                 response_length=response_length,
                 pad_token_id=self.pad_token_id,
                 teacher_sampled_logprobs=teacher_sampled_logprobs,
-                teacher_entropy=teacher_entropy,
             )
             padded_teacher_ids.append(padded_ids)
             padded_teacher_logprobs.append(padded_logprobs)
             if has_sampled_logprobs and padded_sampled_logprobs is not None:
                 padded_teacher_sampled_logprobs.append(padded_sampled_logprobs)
-            if has_entropy and padded_entropy is not None:
-                padded_teacher_entropy.append(padded_entropy)
 
         batch_dict = {
             "teacher_ids": torch.cat(padded_teacher_ids),
@@ -216,8 +188,6 @@ class AsyncTeacherLLMServerManager(AsyncLLMServerManager):
         }
         if has_sampled_logprobs and padded_teacher_sampled_logprobs:
             batch_dict["teacher_sampled_logprobs"] = torch.cat(padded_teacher_sampled_logprobs)
-        if has_entropy and padded_teacher_entropy:
-            batch_dict["teacher_entropy"] = torch.cat(padded_teacher_entropy)
 
         batch = TensorDict(batch_dict, batch_size=len(data))
         return DataProto(batch=batch)
